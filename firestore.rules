@@ -1,0 +1,170 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Funções auxiliares de segurança
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    function getUserDoc() {
+      return /databases/$(database)/documents/usuarios/$(request.auth.uid);
+    }
+
+    function hasUserDoc() {
+      return exists(getUserDoc());
+    }
+
+    function getUserData() {
+      return get(getUserDoc()).data;
+    }
+    
+    // Regra estrita: apenas contas configuradas manualmente no Firebase Console
+    // com is_admin == true em /usuarios/{uid} possuem perfil de Coordenação.
+    function isCoordenacao() {
+      return isAuthenticated() && hasUserDoc() && getUserData().is_admin == true;
+    }
+    
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    // Regra Global: Nenhum dado é público sem autenticação (RN01, RN05)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Coleção: usuarios
+    match /usuarios/{uid} {
+      // Usuário pode ler seu próprio perfil; Coordenação pode ler qualquer um
+      allow read: if isOwner(uid) || isCoordenacao();
+
+      // Usuários criados pelo aplicativo são SEMPRE 'responsavel' com is_admin == false.
+      // O atributo is_admin == true só pode ser adicionado manualmente via Firebase Console.
+      allow create: if isOwner(uid) &&
+        request.resource.data.get('is_admin', false) == false &&
+        request.resource.data.get('role', 'responsavel') == 'responsavel';
+
+      // O atributo is_admin é estritamente imutável via cliente (ninguém pode alterar is_admin pelo app).
+      allow update: if (isOwner(uid) || isCoordenacao()) &&
+        request.resource.data.get('is_admin', false) == resource.data.get('is_admin', false) &&
+        (
+          resource.data.get('is_admin', false) == true ||
+          request.resource.data.get('role', 'responsavel') == 'responsavel'
+        );
+
+      allow delete: if (isOwner(uid) || isCoordenacao()) &&
+        resource.data.get('is_admin', false) == false;
+    }
+
+    // Coleção: turmas
+    match /turmas/{turmaId} {
+      // Usuários autenticados podem consultar turmas institucionais
+      allow read: if isAuthenticated();
+      // Apenas coordenação pode criar, editar ou excluir turmas (RN04, RN10)
+      allow write: if isCoordenacao();
+    }
+
+    // Coleção: alunos
+    match /alunos/{alunoId} {
+      // Coordenação pode ler e listar todos os alunos;
+      // Responsáveis autenticados podem consultar pontualmente (get ou busca limitada por matrícula),
+      // bloqueando listagem irrestrita em massa da coleção inteira (LGPD, RN01, RN05)
+      allow get: if isAuthenticated();
+      allow list: if isCoordenacao() || (
+        isAuthenticated() && (
+          request.query.limit <= 2 ||
+          (
+            hasUserDoc() && (
+              resource.data.matricula == getUserData().matricula ||
+              (getUserData().matriculasVinculadas != null && resource.data.matricula in getUserData().matriculasVinculadas)
+            )
+          )
+        )
+      );
+      // Apenas coordenação possui permissão de escrita (RN04, RN11)
+      allow write: if isCoordenacao();
+    }
+
+    // Coleção: comunicados
+    match /comunicados/{comunicadoId} {
+      // Coordenação pode ler todos.
+      // Responsável pode ler comunicados com escopo "Geral" (RN02)
+      // ou com escopo "Turma" pertencentes à turma do dependente ativo (RN03)
+      allow read: if isCoordenacao() || (
+        isAuthenticated() && (
+          resource.data.escopo == 'Geral' ||
+          (
+            hasUserDoc() && (
+              resource.data.turmaId == getUserData().turmaId ||
+              (resource.data.turmasIds != null && getUserData().turmaId in resource.data.turmasIds)
+            )
+          )
+        )
+      );
+      // Apenas coordenação pode criar, editar ou excluir comunicados (RN04)
+      allow write: if isCoordenacao();
+    }
+
+    // Coleção: boletins
+    match /boletins/{boletimId} {
+      // Coordenação pode ler todos os boletins.
+      // Responsável só acessa o boletim da matrícula do dependente ativo ou vinculado (RN01, RN05)
+      allow read: if isCoordenacao() || (
+        isAuthenticated() && hasUserDoc() && (
+          resource.data.matricula == getUserData().matricula ||
+          (getUserData().matriculasVinculadas != null && resource.data.matricula in getUserData().matriculasVinculadas)
+        )
+      );
+      // Apenas coordenação pode processar e atualizar boletins (RN04, RN09)
+      allow write: if isCoordenacao();
+    }
+
+    // Coleção: horariosEscolares
+    match /horariosEscolares/{horarioId} {
+      allow read: if isAuthenticated();
+      allow write: if isCoordenacao();
+    }
+
+    // Coleção: eventosCalendario
+    match /eventosCalendario/{eventoId} {
+      allow read: if isAuthenticated();
+      allow write: if isCoordenacao();
+    }
+
+    // Coleção: contatos
+    match /contatos/{contatoId} {
+      allow read: if isAuthenticated();
+      allow write: if isCoordenacao();
+    }
+
+    // Coleção: documentos
+    match /documentos/{documentoId} {
+      allow read: if isAuthenticated();
+      // Documento especial do Cardápio Semanal:
+      // A coordenação possui controle total (criação, exclusão e alteração de pasta).
+      // Responsáveis autenticados podem atualizar exclusivamente os campos do arquivo mais recente em background,
+      // sem permissão para alterar o link da pasta ou o ID da pasta (RN04).
+      allow update: if isAuthenticated() && (
+        isCoordenacao() || (
+          documentoId == 'cardapio-semanal' &&
+          request.resource.data.pastaDriveId == resource.data.pastaDriveId &&
+          request.resource.data.pastaDriveUrl == resource.data.pastaDriveUrl &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'ultimoArquivoId',
+            'ultimoArquivoNome',
+            'ultimoArquivoData',
+            'atualizadoEm'
+          ])
+        )
+      );
+      allow create, delete: if isCoordenacao();
+
+      // Subcoleção de fragmentos (chunks) Base64 de arquivos compactados
+      match /chunks/{chunkId} {
+        allow read: if isAuthenticated();
+        allow write: if isCoordenacao();
+      }
+    }
+  }
+}
